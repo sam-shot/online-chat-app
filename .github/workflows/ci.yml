@@ -1,0 +1,224 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+jobs:
+  test-server:
+    name: Test Server
+    runs-on: ubuntu-latest
+    
+    strategy:
+      matrix:
+        node-version: [16.x, 18.x, 20.x]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ matrix.node-version }}
+        cache: 'npm'
+    
+    - name: Install dependencies
+      run: |
+        npm ci
+        cd server && npm ci
+    
+    - name: Run linting
+      run: cd server && npm run lint
+    
+    - name: Run tests with coverage
+      run: cd server && npm run test:coverage
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        directory: ./server/coverage
+        flags: server
+        name: server-coverage
+    
+    - name: Check coverage thresholds
+      run: |
+        cd server
+        npm run test:coverage -- --coverageReporters=json-summary
+        node -e "
+        const coverage = require('./coverage/coverage-summary.json');
+        const totals = coverage.total;
+        const thresholds = { branches: 80, functions: 80, lines: 80, statements: 80 };
+        let failed = false;
+        for (const [metric, threshold] of Object.entries(thresholds)) {
+          const pct = totals[metric].pct;
+          if (pct < threshold) {
+            console.error(\`❌ Coverage for \${metric} (\${pct}%) is below threshold (\${threshold}%)\`);
+            failed = true;
+          } else {
+            console.log(\`✅ Coverage for \${metric}: \${pct}%\`);
+          }
+        }
+        if (failed) process.exit(1);
+        "
+
+  test-client:
+    name: Test Client
+    runs-on: ubuntu-latest
+    
+    strategy:
+      matrix:
+        node-version: [16.x, 18.x, 20.x]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js ${{ matrix.node-version }}
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ matrix.node-version }}
+        cache: 'npm'
+    
+    - name: Install dependencies
+      run: |
+        npm ci
+        cd client && npm ci
+    
+    - name: Run linting
+      run: cd client && npm run lint
+    
+    - name: Run tests with coverage
+      run: cd client && npm run test:coverage
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        directory: ./client/coverage
+        flags: client
+        name: client-coverage
+    
+    - name: Check coverage thresholds
+      run: |
+        cd client
+        npm run test:coverage -- --coverageReporters=json-summary
+        node -e "
+        const coverage = require('./coverage/coverage-summary.json');
+        const totals = coverage.total;
+        const thresholds = { branches: 80, functions: 80, lines: 80, statements: 80 };
+        let failed = false;
+        for (const [metric, threshold] of Object.entries(thresholds)) {
+          const pct = totals[metric].pct;
+          if (pct < threshold) {
+            console.error(\`❌ Coverage for \${metric} (\${pct}%) is below threshold (\${threshold}%)\`);
+            failed = true;
+          } else {
+            console.log(\`✅ Coverage for \${metric}: \${pct}%\`);
+          }
+        }
+        if (failed) process.exit(1);
+        "
+    
+    - name: Build client
+      run: cd client && npm run build
+
+  e2e-tests:
+    name: E2E Tests
+    runs-on: ubuntu-latest
+    needs: [test-server, test-client]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+        cache: 'npm'
+    
+    - name: Install dependencies
+      run: npm ci
+    
+    - name: Start application
+      run: |
+        npm run dev &
+        npx wait-on http://localhost:3000 http://localhost:5173
+    
+    - name: Run Cypress tests
+      uses: cypress-io/github-action@v6
+      with:
+        working-directory: client
+        wait-on: 'http://localhost:5173'
+        wait-on-timeout: 120
+    
+    - name: Upload Cypress screenshots
+      if: failure()
+      uses: actions/upload-artifact@v3
+      with:
+        name: cypress-screenshots
+        path: client/cypress/screenshots
+    
+    - name: Upload Cypress videos
+      if: always()
+      uses: actions/upload-artifact@v3
+      with:
+        name: cypress-videos
+        path: client/cypress/videos
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Run npm audit
+      run: |
+        npm audit --audit-level=high
+        cd server && npm audit --audit-level=high
+        cd ../client && npm audit --audit-level=high
+
+  code-quality:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18.x'
+        cache: 'npm'
+    
+    - name: Install dependencies
+      run: npm ci
+    
+    - name: Check formatting
+      run: npm run format:check
+    
+    - name: SonarCloud Scan
+      uses: SonarSource/sonarcloud-github-action@master
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    needs: [test-server, test-client, e2e-tests, security-scan, code-quality]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Deploy to staging
+      run: |
+        echo "Deploying to staging environment..."
+        # Add actual deployment commands here
